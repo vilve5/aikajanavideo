@@ -3,13 +3,12 @@ from PIL import Image, ImageDraw, ImageFont
 
 BASE = '/workspace/aikajana'
 TILE_DIR = os.path.join(BASE, 'tiles_opentopo')
-OUT = os.path.join(BASE, 'timeline_2026_v4.mp4')
+OUT = os.path.join(BASE, 'timeline_2026_v5.mp4')
 W, H, FPS = 1920, 1080, 30
-SCENE_SEC = 20
+FRAMES_PER = 20 * FPS          # 600 per month
 N_SCENES = 12
-FRAMES_PER = SCENE_SEC * FPS          # 600
-N_FRAMES = N_SCENES * FRAMES_PER       # 7200
-TRIP_COLOR = (255, 46, 99)            # single color for all trips
+N_FRAMES = N_SCENES * FRAMES_PER
+TRIP_COLOR = (255, 46, 99)     # one single color for all trips
 
 TRIPS = json.load(open(os.path.join(BASE, 'trips.json')))['trips']
 TZ = datetime.timezone(datetime.timedelta(hours=2))
@@ -19,26 +18,10 @@ def lon2x(lon, z): return (lon + 180.0) / 360.0 * world(z)
 def lat2y(lat, z):
     return (1.0 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2.0 * world(z)
 
-# ---------- fixed view over ALL 2026 trips (same projection in every scene) ----------
-all_lats = [p[0] for t in TRIPS for p in t['pts']]
-all_lons = [p[1] for t in TRIPS for p in t['pts']]
-lat0, lat1, lon0, lon1 = min(all_lats), max(all_lats), min(all_lons), max(all_lons)
-Z = 3
-for zz in range(15, 2, -1):
-    dx = lon2x(lon1, zz) - lon2x(lon0, zz)
-    dy = lat2y(lat0, zz) - lat2y(lat1, zz)
-    if dx <= W * 0.86 and dy <= H * 0.86:
-        Z = zz
-        break
-clat, clon = (lat0 + lat1) / 2, (lon0 + lon1) / 2
-CX, CY = lon2x(clon, Z), lat2y(clat, Z)
-OX, OY = CX - W / 2, CY - H / 2
-def ll2px(lat, lon): return (lon2x(lon, Z) - OX, lat2y(lat, Z) - OY)
-print('fixed view: zoom', Z, 'bbox', lat0, lat1, lon0, lon1, flush=True)
-
-# ---------- tiles ----------
+# ---------- tiles (OpenTopoMap, free/open; rotate subdomains) ----------
 UA = {'User-Agent': 'AikajanaYearRecap/1.0 (personal, non-commercial; contact: local)'}
 fetched = [0]
+SUB = ['a', 'b', 'c']
 def get_tile(z, x, y):
     n = 2 ** z
     if x < 0 or y < 0 or x >= n or y >= n: return None
@@ -48,7 +31,8 @@ def get_tile(z, x, y):
     if not os.path.exists(f):
         for attempt in range(3):
             try:
-                req = urllib.request.Request(f'https://a.tile.opentopomap.org/{z}/{x}/{y}.png', headers=UA)
+                s = SUB[fetched[0] % 3]
+                req = urllib.request.Request(f'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', headers=UA)
                 with urllib.request.urlopen(req, timeout=20) as r:
                     open(f, 'wb').write(r.read())
                 fetched[0] += 1
@@ -62,15 +46,26 @@ def get_tile(z, x, y):
     except Exception:
         return None
 
-base = Image.new('RGB', (W, H), (170, 211, 223))
-x0, x1 = int(OX // 256) - 1, int((OX + W) // 256) + 1
-y0, y1 = int(OY // 256) - 1, int((OY + H) // 256) + 1
-for tx in range(x0, x1 + 1):
-    for ty in range(y0, y1 + 1):
-        t = get_tile(Z, tx, ty)
-        if t is not None:
-            base.paste(t, (int(tx * 256 - OX), int(ty * 256 - OY)))
-print('base map done, tiles fetched:', fetched[0], flush=True)
+def build_base(lat0, lat1, lon0, lon1):
+    z = 3
+    for zz in range(15, 2, -1):
+        dx = lon2x(lon1, zz) - lon2x(lon0, zz)
+        dy = lat2y(lat0, zz) - lat2y(lat1, zz)
+        if dx <= W * 0.88 and dy <= H * 0.88:
+            z = zz
+            break
+    clat, clon = (lat0 + lat1) / 2, (lon0 + lon1) / 2
+    cx, cy = lon2x(clon, z), lat2y(clat, z)
+    ox, oy = cx - W / 2, cy - H / 2
+    img = Image.new('RGB', (W, H), (168, 198, 226))
+    x0, x1 = int(ox // 256) - 1, int((ox + W) // 256) + 1
+    y0, y1 = int(oy // 256) - 1, int((oy + H) // 256) + 1
+    for tx in range(x0, x1 + 1):
+        for ty in range(y0, y1 + 1):
+            t = get_tile(z, tx, ty)
+            if t is not None:
+                img.paste(t, (int(tx * 256 - ox), int(ty * 256 - oy)))
+    return img, z, ox, oy
 
 # ---------- km counter ----------
 trips = sorted(TRIPS, key=lambda t: t['start'])
@@ -102,24 +97,11 @@ def draw_text_shadow(d, xy, s, font, fill=(255,255,255)):
     d.text((xy[0]+3, xy[1]+3), s, font=font, fill=(0,0,0))
     d.text(xy, s, font=font, fill=fill)
 
-# ---------- scenes: month -> trips, each month exactly FRAMES_PER frames ----------
+# ---------- scenes ----------
 scenes = [[] for _ in range(N_SCENES)]
 for t in trips:
     scenes[datetime.datetime.fromtimestamp(t['start']).month - 1].append(t)
-
-# pixel polylines precomputed once (fixed view)
 MIN_DRAW_M = 300.0
-scene_pix = []
-for si in range(N_SCENES):
-    tp_list = []
-    for t in scenes[si]:
-        if t['dist'] < MIN_DRAW_M: continue
-        px = [ll2px(la, lo) for la, lo in t['pts']]
-        cum = [0.0]
-        for i in range(1, len(px)):
-            cum.append(cum[-1] + math.hypot(px[i][0]-px[i-1][0], px[i][1]-px[i-1][1]))
-        tp_list.append({'t': t, 'px': px, 'cum': cum, 'total': cum[-1], 'drawn': 0.0})
-    scene_pix.append(tp_list)
 
 import imageio_ffmpeg
 proc = subprocess.Popen([imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
@@ -128,18 +110,34 @@ proc = subprocess.Popen([imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-f', 'rawvideo'
                          '-pix_fmt', 'yuv420p', '-movflags', '+faststart', OUT],
                         stdin=subprocess.PIPE)
 
-overlay = Image.new('RGBA', (W, H), (0, 0, 0, 0))   # persists across all scenes (fixed view)
-od = ImageDraw.Draw(overlay)
+prev_frame = None
 t_start = time.time()
 f_global = 0
 for si in range(N_SCENES):
+    ts = scenes[si]
+    lats = [p[0] for t in ts for p in t['pts']]
+    lons = [p[1] for t in ts for p in t['pts']]
+    base, z, ox, oy = build_base(min(lats), max(lats), min(lons), max(lons))
+    def ll2px(lat, lon, z=z, ox=ox, oy=oy):
+        return (lon2x(lon, z) - ox, lat2y(lat, z) - oy)
+    overlay = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    trip_pix = []
+    for t in ts:
+        if t['dist'] < MIN_DRAW_M: continue
+        px = [ll2px(la, lo) for la, lo in t['pts']]
+        cum = [0.0]
+        for i in range(1, len(px)):
+            cum.append(cum[-1] + math.hypot(px[i][0]-px[i-1][0], px[i][1]-px[i-1][1]))
+        trip_pix.append({'t': t, 'px': px, 'cum': cum, 'total': cum[-1], 'drawn': 0.0})
     m = si + 1
     m_start = datetime.datetime(2026, m, 1, tzinfo=TZ).timestamp()
-    m_end = datetime.datetime(2026, m % 12 + 1, 1, tzinfo=TZ).timestamp() if m < 12 else datetime.datetime(2027, 1, 1, tzinfo=TZ).timestamp()
+    m_end = (datetime.datetime(2026, m % 12 + 1, 1, tzinfo=TZ) if m < 12 else datetime.datetime(2027, 1, 1, tzinfo=TZ)).timestamp()
+    print(f'scene {m}: zoom {z}, {len(trip_pix)} drawn trips, tiles {fetched[0]}', flush=True)
     for k in range(FRAMES_PER):
         T = m_start + (m_end - m_start) * (k + 0.5) / FRAMES_PER
         f_global += 1
-        for tp in scene_pix[si]:
+        for tp in trip_pix:
             t = tp['t']
             prog = max(0.0, min(1.0, (T - t['start']) / (t['end'] - t['start'])))
             target = prog * tp['total']
@@ -158,7 +156,7 @@ for si in range(N_SCENES):
         img.paste(overlay, (0, 0), overlay)
         d = ImageDraw.Draw(img)
         pos = None; best = -1
-        for tp in scene_pix[si]:
+        for tp in trip_pix:
             t = tp['t']
             if t['start'] <= T <= t['end'] and tp['total'] > 0:
                 prog = (T - t['start']) / (t['end'] - t['start'])
@@ -172,7 +170,7 @@ for si in range(N_SCENES):
                     pos = (tp['px'][i][0] + (tp['px'][i+1][0]-tp['px'][i][0]) * fr,
                            tp['px'][i][1] + (tp['px'][i+1][1]-tp['px'][i][1]) * fr)
         if pos is None:
-            done = [tp for tp in scene_pix[si] if tp['t']['end'] <= T]
+            done = [tp for tp in trip_pix if tp['t']['end'] <= T]
             if done: pos = done[-1]['px'][-1]
         if pos is not None:
             pulse = 13 + 3 * math.sin(f_global * 0.2)
@@ -189,9 +187,13 @@ for si in range(N_SCENES):
         d.text((W - 40 - tw - 18, H - 40 - 100), km_s, font=F_KM, fill=(255,255,255))
         d.text((40, H - 34), 'Map data © OpenStreetMap contributors, © OpenTopoMap (CC-BY-SA)', font=F_ATTR, fill=(255,255,255))
         d.text((41, H - 33), 'Map data © OpenStreetMap contributors, © OpenTopoMap (CC-BY-SA)', font=F_ATTR, fill=(0,0,0,160))
-        proc.stdin.write(img.convert('RGB').tobytes())
+        frame = img.convert('RGB')
+        if prev_frame is not None and k < 5:
+            frame = Image.blend(prev_frame, frame, (k + 1) / 5)
+        proc.stdin.write(frame.tobytes())
         if f_global % 600 == 0:
             print(f'frame {f_global}/{N_FRAMES} month {si+1}/12 elapsed {time.time()-t_start:.0f}s', flush=True)
+    prev_frame = frame
 
 proc.stdin.close(); proc.wait()
 print('DONE', OUT, 'frames', N_FRAMES, 'tiles', fetched[0], 'time %.0fs' % (time.time()-t_start), flush=True)
