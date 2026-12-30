@@ -151,6 +151,7 @@ def make_ll2px(z, ox, oy):
     return lambda lat, lon: (lon2x(lon, z) - ox, lat2y(lat, z) - oy)
 
 base = None; overlay = None; ll2px = None; drawn = {}
+cur_T = [T0]
 base_z = Z0
 cam_lat, cam_lon = trips[0]['pts'][0] if trips else (61.0, 24.0)
 stay = [cam_lat, cam_lon]
@@ -173,13 +174,20 @@ def ensure_base(lat, lon, fast=False):
     ll2px = make_ll2px(z0, ox, oy)
     base_z = z0
     px_cache = {}
-    # drawn säilyy osuutena (0..1), koska pikselikoordinaatit muuttuvat kannan mukana
+    # drawn säilyy osuutena (0..1); kannan vaihduttua piirretään valmiit reitit uudelleen
+    od2 = ImageDraw.Draw(overlay)
+    for ti2, t2 in enumerate(trips):
+        if t2['end'] <= cur_T[0]:
+            draw_trip_segments(od2, ti2, 1.0, px_cache)
+        elif t2['start'] <= cur_T[0]:
+            draw_trip_segments(od2, ti2, (cur_T[0] - t2['start']) / (t2['end'] - t2['start']), px_cache)
 
 def draw_trip_segments(od, ti, target_frac, px_cache):
     """Piirtää matkan osuuden [drawn[ti]..target_frac] punaisena. drawn on 0..1."""
     t = trips[ti]
     if ti not in px_cache:
-        px = [ll2px(p[0], p[1]) for p in t['pts']]
+        raw = ([trips[ti-1]['pts'][-1]] if ti > 0 else []) + t['pts']  # yhdistävä jana: reitti ei katkea
+        px = [ll2px(p[0], p[1]) for p in raw]
         cum = [0.0]
         for i in range(1, len(px)):
             cum.append(cum[-1] + math.hypot(px[i][0]-px[i-1][0], px[i][1]-px[i-1][1]))
@@ -211,10 +219,13 @@ gbase, gox, goy = build_canvas(4, gx := lon2x((BB[2]+BB[3])/2, 4), lat2y((BB[0]+
 goverlay = Image.new('RGBA', (gw, gh), (0, 0, 0, 0))
 god = ImageDraw.Draw(goverlay)
 gll2px = make_ll2px(4, gox, goy)
+prev_end = None
 for t in trips:
-    px = [gll2px(p[0], p[1]) for p in t['pts']]
+    raw = ([prev_end] if prev_end else []) + t['pts']
+    px = [gll2px(p[0], p[1]) for p in raw]
     if len(px) >= 2:
         god.line(px, fill=RED + (220,), width=2, joint='curve')
+    prev_end = t['pts'][-1]
 gcomposite = gbase.copy(); gcomposite.paste(goverlay, (0, 0), goverlay)
 log.info('globaali näkymä valmis %dx%d, tiilejä yhteensä %d', gw, gh, fetched[0])
 
@@ -226,6 +237,7 @@ FOLLOW_END = N_FRAMES - 600   # viimeiset 20 s globaali zoom-out
 for f in range(N_FRAMES):
     frac = (f + 0.5) / N_FRAMES
     T = T0 + (T1 - T0) * frac
+    cur_T[0] = T
     if f < FOLLOW_END:
         pos, act = pos_at(T)
         # Kamera seuraa oleskelupaikkoja: kun liike on hidasta (<=2 km/frame),
