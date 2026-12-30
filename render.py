@@ -10,13 +10,13 @@ render7.py — trips2.json -> 6 min video, YKSI yhtenäinen katkeamaton reittivi
 - 360 s, 1920x1080, 30 fps.
 """
 import json, math, os, subprocess, time, bisect, datetime, logging
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
 log = logging.getLogger('render7')
 
 BASE = '/workspace/aikajana'
-OUT = os.path.join(BASE, 'timeline_2026_v7_silent.mp4')
+OUT = os.path.join(BASE, 'timeline_2026_v8_silent.mp4')
 W, H, FPS, DUR = 1920, 1080, 30, 360
 N_FRAMES = DUR * FPS
 RED = (255, 0, 0)
@@ -151,6 +151,19 @@ proc = subprocess.Popen([imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-f', 'rawvideo'
                         stdin=subprocess.PIPE)
 
 overlay = Image.new('RGBA', (cw, ch), (0, 0, 0, 0))
+# vinjetti (tummat reunat, reel-tyyli)
+vig = Image.new('L', (cw, ch), 0)
+vd = ImageDraw.Draw(vig)
+vw, vh = cw // 2, ch // 2
+import math as _m
+for yy in range(0, ch, 4):
+    for xx in range(0, cw, 4):
+        d = _m.hypot((xx - vw) / (cw * 0.62), (yy - vh) / (ch * 0.62))
+        a = max(0, min(110, int((d - 0.72) * 320)))
+        vd.rectangle([xx, yy, xx + 3, yy + 3], fill=a)
+vig = vig.filter(ImageFilter.GaussianBlur(18))
+vignette = Image.new('RGBA', (cw, ch), (0, 0, 0, 0))
+vignette.putalpha(vig)
 drawn_len = 0.0
 t_start = time.time()
 for f in range(N_FRAMES):
@@ -165,11 +178,13 @@ for f in range(N_FRAMES):
             segs.append((chain_px[i], chain_px[i+1])); i += 1
         if segs:
             flat = [c for s in segs for c in s]
-            od.line(flat, fill=(120, 0, 0, 130), width=5, joint='curve')
-            od.line(flat, fill=RED + (240,), width=3, joint='curve')
+            od.line(flat, fill=(255, 0, 0, 45), width=11, joint='curve')   # hehku
+            od.line(flat, fill=(255, 0, 0, 110), width=6, joint='curve')   # puolikas
+            od.line(flat, fill=RED + (255,), width=3, joint='curve')       # ydin
             drawn_len = target
     img = base.copy()
     img.paste(overlay, (0, 0), overlay)
+    img.paste(vignette, (0, 0), vignette)
     frame = img.resize((W, H), Image.LANCZOS).convert('RGB')
     d = ImageDraw.Draw(frame)
     # merkki
